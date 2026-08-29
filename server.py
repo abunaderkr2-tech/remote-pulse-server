@@ -1,44 +1,90 @@
-import asyncio
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-import uvicorn
+import os
+from typing import Dict
+from fastapi import FastAPI, File, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
-app = FastAPI(title="Remote Pulse Relay Server")
+app = FastAPI()
 
-# تخزين الأجهزة والبرامج المتصلة
-# Structure: { "device_id": { "phone": websocket, "desktop": websocket } }
-connections = {}
+# مجلد حفظ الملفات المرفوعة مؤقتاً
+UPLOAD_DIR = "uploaded_files"
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+# إدارة الاتصالات النشطة
+active_connections: Dict[str, Dict[str, WebSocket]] = {}
+
+
+@app.get("/")
+def read_root():
+    return {"status": "Remote Pulse Server Running"}
+
 
 @app.websocket("/ws/{client_type}/{device_id}")
-async def websocket_endpoint(websocket: WebSocket, client_type: str, device_id: str):
+async def websocket_endpoint(
+    websocket: WebSocket, client_type: str, device_id: str
+):
     await websocket.accept()
-    
-    # تهيئة السجل للجهاز
-    if device_id not in connections:
-        connections[device_id] = {"phone": None, "desktop": None}
-    
-    # تسجيل الاتصال حسب نوعه (phone أو desktop)
-    connections[device_id][client_type] = websocket
+
+    if device_id not in active_connections:
+        active_connections[device_id] = {}
+
+    active_connections[device_id][client_type] = websocket
     print(f"✅ تم اتصال [{client_type}] للجهاز ID: {device_id}")
+
+    # إبلاغ الطرف الآخر عند الاتصال
+    other_type = "phone" if client_type == "desktop" else "desktop"
+    if other_type in active_connections[device_id]:
+        await active_connections[device_id][other_type].send_json(
+            {"type": "STATUS", "msg": "الجوال متصل بالشبكة وجاهز"}
+        )
 
     try:
         while True:
-            # استقبال البيانات/الأوامر
             data = await websocket.receive_text()
-            
-            # توجيه الرسالة للطرف الآخر
-            target_type = "phone" if client_type == "desktop" else "desktop"
-            target_ws = connections[device_id].get(target_type)
-            
-            if target_ws:
-                await target_ws.send_text(data)
-                print(f"➡️ تم نقل بيانات من [{client_type}] إلى [{target_type}]")
-            else:
-                print(f"⚠️ الطرف الآخر [{target_type}] غير متصل حالياً.")
-
+            # توجيه الرسائل بين اللابتوب والجوال
+            if other_type in active_connections[device_id]:
+                await active_connections[device_id][other_type].send_text(
+                    data
+                )
     except WebSocketDisconnect:
-        connections[device_id][client_type] = None
         print(f"❌ انقطع اتصال [{client_type}] للجهاز ID: {device_id}")
+        if client_type in active_connections.get(device_id, {}):
+            del active_connections[device_id][client_type]
+        if other_type in active_connections.get(device_id, {}):
+            await active_connections[device_id][other_type].send_json(
+                {"type": "STATUS", "msg": "انقطع اتصال الجوال"}
+            )
 
-if __name__ == "__main__":
-    # تشغيل الخادم على المنفذ 8000
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+
+@app.post("/upload/{device_id}")
+async def upload_file(device_id: str, file: UploadFile = File(...)):
+    """مسار يستقبله الجوال لرفع الملفات إلى السيرفر السحابي"""
+    file_path = os.path.join(UPLOAD_DIR, file.filename)
+    with open(file_path, "wb") as f:
+        content = await file.read()
+        f.write(content)
+
+    # إشعارات للابتوب بوجود ملف جاهز للتنزيل
+    if (
+        device_id in active_connections
+        and "desktop" in active_connections[device_id]
+    ):
+        file_url = f"https://remote-pulse-server.onrender.com/files/{file.filename}"
+        await active_connections[device_id]["desktop"].send_json(
+            {
+                "type": "FILE_DOWNLOAD_READY",
+                "file_name": file.filename,
+                "file_url": file_url,
+            }
+        )
+
+    return {"status": "success", "filename": file.filename}
+
+
+@app.get("/files/{filename}")
+async def get_file(filename: str):
+    """مسار يستدعيه اللابتوب لتنزيل الملف الحقيقي"""
+    file_path = os.path.join(UPLOAD_DIR, filename)
+    if os.path.exists(file_path):
+        return FileResponse(file_path)
+    return {"error": "File not found"}
