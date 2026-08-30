@@ -1,75 +1,98 @@
 import os
-from typing import Dict
-from fastapi import FastAPI, File, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+import json
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, HTTPException
 from fastapi.staticfiles import StaticFiles
 
-app = FastAPI()
+app = FastAPI(title="Remote Pulse Cloud Server")
 
-# مجلد حفظ الصور على السيرفر
-UPLOAD_DIR = "uploaded_files"
+# مجلد حفظ الملفات المرفوعة مؤقتاً على السيرفر
+UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+
+# إتاحة الوصول للملفات عبر رابط مباشر
 app.mount("/files", StaticFiles(directory=UPLOAD_DIR), name="files")
 
-active_connections: Dict[str, Dict[str, WebSocket]] = {}
+# تخزين الاتصالات النشطة
+phone_connections: dict[str, WebSocket] = {}
+desktop_connections: dict[str, WebSocket] = {}
 
-
-@app.get("/")
-def read_root():
-    return {"status": "Remote Pulse Image Server Running"}
-
-
-@app.websocket("/ws/{client_type}/{device_id}")
-async def websocket_endpoint(
-    websocket: WebSocket, client_type: str, device_id: str
-):
+@app.websocket("/ws/phone/{device_id}")
+async def websocket_phone_endpoint(websocket: WebSocket, device_id: str):
     await websocket.accept()
-    if device_id not in active_connections:
-        active_connections[device_id] = {}
-
-    active_connections[device_id][client_type] = websocket
-
-    # إشعار الطرف الآخر بحالة الاتصال
-    other_type = "phone" if client_type == "desktop" else "desktop"
-    if other_type in active_connections[device_id]:
-        await active_connections[device_id][other_type].send_json(
-            {"type": "STATUS", "msg": f"{client_type} متصل الآن"}
-        )
+    phone_connections[device_id] = websocket
+    print(f"📱 Phone connected: {device_id}")
+    
+    # إبلاغ اللابتوب بتصل الجوال
+    if device_id in desktop_connections:
+        await desktop_connections[device_id].send_json({
+            "type": "STATUS",
+            "msg": "Phone Connected & Ready"
+        })
 
     try:
         while True:
-            await websocket.receive_text()
+            data = await websocket.receive_text()
+            # إمكانية استقبال رسائل من الجوال وتحويلها للابتوب
+            if device_id in desktop_connections:
+                await desktop_connections[device_id].send_text(data)
     except WebSocketDisconnect:
-        if client_type in active_connections.get(device_id, {}):
-            del active_connections[device_id][client_type]
-        if other_type in active_connections.get(device_id, {}):
-            await active_connections[device_id][other_type].send_json(
-                {"type": "STATUS", "msg": f"انقطع اتصال {client_type}"}
-            )
+        print(f"📱 Phone disconnected: {device_id}")
+        phone_connections.pop(device_id, None)
+        if device_id in desktop_connections:
+            await desktop_connections[device_id].send_json({
+                "type": "STATUS",
+                "msg": "Phone Disconnected"
+            })
 
+@app.websocket("/ws/desktop/{device_id}")
+async def websocket_desktop_endpoint(websocket: WebSocket, device_id: str):
+    await websocket.accept()
+    desktop_connections[device_id] = websocket
+    print(f"💻 Desktop connected for device: {device_id}")
+
+    # إبلاغ اللابتوب بحالة الجوال عند الاتصال
+    phone_status = "Phone Connected & Ready" if device_id in phone_connections else "Phone Offline"
+    await websocket.send_json({"type": "STATUS", "msg": phone_status})
+
+    try:
+        while True:
+            data = await websocket.receive_text()
+            # توجيه أوامر اللابتوب إلى الجوال مباشرة
+            if device_id in phone_connections:
+                await phone_connections[device_id].send_text(data)
+            else:
+                await websocket.send_json({
+                    "type": "STATUS",
+                    "msg": "Cannot send command: Phone is Offline"
+                })
+    except WebSocketDisconnect:
+        print(f"💻 Desktop disconnected for device: {device_id}")
+        desktop_connections.pop(device_id, None)
 
 @app.post("/upload/{device_id}")
 async def upload_file(device_id: str, file: UploadFile = File(...)):
-    """مسار يستقبله الجوال لرفع الصورة"""
-    file_path = os.path.join(UPLOAD_DIR, file.filename)
-    with open(file_path, "wb") as f:
-        content = await file.read()
-        f.write(content)
+    """استقبال الصور من الجوال وتنبيه اللابتوب فوراً"""
+    try:
+        file_path = os.path.join(UPLOAD_DIR, file.filename)
+        with open(file_path, "wb") as f:
+            content = await file.read()
+            f.write(content)
 
-    # إرسال إشعار فوري للابتوب برابط الصورة
-    if (
-        device_id in active_connections
-        and "desktop" in active_connections[device_id]
-    ):
-        file_url = (
-            f"https://remote-pulse-server.onrender.com/files/{file.filename}"
-        )
-        await active_connections[device_id]["desktop"].send_json(
-            {
+        # رابط الصورة المباشر من السيرفر
+        file_url = f"https://remote-pulse-server.onrender.com/files/{file.filename}"
+
+        # تنبيه اللابتوب بالصورة الجديدة
+        if device_id in desktop_connections:
+            await desktop_connections[device_id].send_json({
                 "type": "NEW_IMAGE",
                 "file_name": file.filename,
-                "file_url": file_url,
-            }
-        )
+                "file_url": file_url
+            })
 
-    return {"status": "success", "filename": file.filename}
+        return {"status": "success", "file_url": file_url}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
