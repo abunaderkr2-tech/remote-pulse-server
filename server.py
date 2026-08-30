@@ -2,21 +2,20 @@ import os
 from typing import Dict
 from fastapi import FastAPI, File, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
 
 app = FastAPI()
 
-# مجلد حفظ الملفات المرفوعة مؤقتاً
+# مجلد حفظ الملفات
 UPLOAD_DIR = "uploaded_files"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
-# إدارة الاتصالات النشطة
+# إدارة الاتصالات النشطة {device_id: {"phone": ws, "desktop": ws}}
 active_connections: Dict[str, Dict[str, WebSocket]] = {}
 
 
 @app.get("/")
 def read_root():
-    return {"status": "Remote Pulse Server Running"}
+    return {"status": "Remote Pulse Server is Running Online"}
 
 
 @app.websocket("/ws/{client_type}/{device_id}")
@@ -35,24 +34,22 @@ async def websocket_endpoint(
     other_type = "phone" if client_type == "desktop" else "desktop"
     if other_type in active_connections[device_id]:
         await active_connections[device_id][other_type].send_json(
-            {"type": "STATUS", "msg": "الجوال متصل بالشبكة وجاهز"}
+            {"type": "STATUS", "msg": f"{client_type} متصل الآن"}
         )
 
     try:
         while True:
             data = await websocket.receive_text()
-            # توجيه الرسائل بين اللابتوب والجوال
+            # توجيه الرسائل بين اللابتوب والجوال مباشرة
             if other_type in active_connections[device_id]:
-                await active_connections[device_id][other_type].send_text(
-                    data
-                )
+                await active_connections[device_id][other_type].send_text(data)
     except WebSocketDisconnect:
         print(f"❌ انقطع اتصال [{client_type}] للجهاز ID: {device_id}")
         if client_type in active_connections.get(device_id, {}):
             del active_connections[device_id][client_type]
         if other_type in active_connections.get(device_id, {}):
             await active_connections[device_id][other_type].send_json(
-                {"type": "STATUS", "msg": "انقطع اتصال الجوال"}
+                {"type": "STATUS", "msg": f"انقطع اتصال {client_type}"}
             )
 
 
@@ -64,12 +61,12 @@ async def upload_file(device_id: str, file: UploadFile = File(...)):
         content = await file.read()
         f.write(content)
 
-    # إشعارات للابتوب بوجود ملف جاهز للتنزيل
+    # إشعار اللابتوب بوجود ملف جاهز للتنزيل
     if (
         device_id in active_connections
         and "desktop" in active_connections[device_id]
     ):
-        file_url = f"https://remote-pulse-server.onrender.com/files/{file.filename}"
+        file_url = f"/files/{file.filename}"
         await active_connections[device_id]["desktop"].send_json(
             {
                 "type": "FILE_DOWNLOAD_READY",
